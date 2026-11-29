@@ -1,6 +1,7 @@
 import { EventCountPayload, InverterCountPayload } from "./counts";
 import { DayEnergyPayload } from "./energy";
 import { FlowPayload } from "./flow";
+import { GridRealtimePayload } from "./grid";
 import { InvertersPayload } from "./inverters";
 import { PermissionsPayload } from "./permissions";
 import { CheckDevicePayload, GenerationUsePayload, PlantPayload, PlantsPayload, RealtimeDataPayload } from "./plants";
@@ -32,3 +33,4 @@ export type PlantApiResponse = ApiResponse<PlantPayload>;
 export type GenerationUseApiResponse = ApiResponse<GenerationUsePayload>;
 export type WeatherApiResponse = ApiResponse<WeatherPayload>;
 export type DayEnergyApiResponse = ApiResponse<DayEnergyPayload>;
+export type GridRealtimeApiResponse = ApiResponse<GridRealtimePayload>;

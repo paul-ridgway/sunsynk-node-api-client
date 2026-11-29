@@ -61,6 +61,7 @@ async function main() {
   const client = new Client(creds.username, creds.password);
   const results: TestResult[] = [];
   let plantId: number | undefined;
+  let inverterSn: string | undefined;
 
   results.push(
     await runTest("getUser", async () => {
@@ -111,12 +112,23 @@ async function main() {
         if (!inv.infos.length) {
           return `0 inverters`;
         }
+        inverterSn = inv.infos[0].sn;
         const descs = inv.infos
           .map((i) => `${i.sn} (${i.model})`)
           .join(", ");
         return `${inv.total} inverter(s): ${descs}`;
       })
     );
+
+    if (inverterSn) {
+      results.push(
+        await runTest("getGridRealtime", async () => {
+          const grid = await client.getGridRealtime(inverterSn!);
+          const volts = grid.vip.map((p) => `${p.volt}V`).join("/");
+          return `${volts}, ${grid.fac}Hz, relay=${grid.acRealyStatus}`;
+        })
+      );
+    }
   }
 
   console.log(

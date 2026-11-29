@@ -1,7 +1,7 @@
 import axios, { AxiosInstance, AxiosRequestHeaders } from "axios";
 import crypto from "crypto";
 import { AuthenticationError } from "./errors";
-import { CheckDeviceApiResponse, DayEnergyApiResponse, EventCountApiResponse, FlowApiResponse, GenerationUseApiResponse, InverterCountApiResponse, InvertersApiResponse, MessagesCountApiResponse, NoticesApiResponse, PermissionsApiResponse, PlantApiResponse, PlantsApiResponse, RealtimeDataApiResponse, TokenApiResponse, UserApiResponse, WeatherApiResponse, WeatherStationProductApiResponse } from "./types";
+import { CheckDeviceApiResponse, DayEnergyApiResponse, EventCountApiResponse, FlowApiResponse, GenerationUseApiResponse, GridRealtimeApiResponse, InverterCountApiResponse, InvertersApiResponse, MessagesCountApiResponse, NoticesApiResponse, PermissionsApiResponse, PlantApiResponse, PlantsApiResponse, RealtimeDataApiResponse, TokenApiResponse, UserApiResponse, WeatherApiResponse, WeatherStationProductApiResponse } from "./types";
 import { DefaultRefreshTokenProvider, RefreshTokenProvider } from "./RefreshTokenProvider";
 
 export class Client {
@@ -131,6 +131,10 @@ export class Client {
 
   async getCheckDevice(plantId: number) {
     return (await this._client.get<CheckDeviceApiResponse>(`/api/v1/plant/${plantId}/check/device?stationId=${plantId}`)).data.data;
+  }
+
+  async getGridRealtime(inverterSn: string) {
+    return (await this._client.get<GridRealtimeApiResponse>(`/api/v1/inverter/grid/${inverterSn}/realtime?sn=${inverterSn}`)).data.data;
   }
 
   async getRealtimeData(plantId: number) {
