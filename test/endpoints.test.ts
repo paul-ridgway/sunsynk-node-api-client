@@ -1,7 +1,8 @@
 import nock from "nock";
 import { describe, expect, it } from "vitest";
 import { Client } from "../src/client";
-import { BASE, PASSWORD, USERNAME, mockAuth, ok, setupHttpMocks } from "./helpers";
+import { ApiError } from "../src/errors";
+import { BASE, PASSWORD, PUBLIC_KEY, USERNAME, mockAuth, ok, setupHttpMocks, tokenResponse } from "./helpers";
 
 setupHttpMocks();
 
@@ -518,13 +519,29 @@ const endpoints: EndpointCase[] = [
 describe("endpoint contract", () => {
   it("covers every public data method on Client", () => {
     const nonData = ["constructor", "setRefreshTokenProvider", "setCredentials"];
-    const privateMethods = ["isTokenExpired", "getPublicKey", "encryptPassword", "updateTokens", "getTokenWithCredentials", "getTokenWithRefreshToken"];
-    const dataMethods = Object.getOwnPropertyNames(Client.prototype)
-      .filter((name) => !nonData.includes(name) && !privateMethods.includes(name))
-      .sort();
+    // Members declared `private` in src/client.ts; authBaseUrl is a getter.
+    const privateMembers = [
+      "isTokenExpired",
+      "unwrap",
+      "encodePathSegment",
+      "authBaseUrl",
+      "getPublicKey",
+      "encryptPassword",
+      "updateTokens",
+      "doUpdateTokens",
+      "signTokenRequest",
+      "storeTokens",
+      "getTokenWithCredentials",
+      "getTokenWithRefreshToken",
+    ];
+    const all = Object.getOwnPropertyNames(Client.prototype);
+    const dataMethods = all.filter((name) => !nonData.includes(name) && !privateMembers.includes(name)).sort();
     const covered = Array.from(new Set(endpoints.map((e) => e.name.split(" ")[0]))).sort();
 
+    // Every excluded name must really exist, so a stale exclusion cannot hide a method.
+    expect([...nonData, ...privateMembers].filter((name) => !all.includes(name))).toEqual([]);
     expect(covered).toEqual(dataMethods);
+    expect(dataMethods).toHaveLength(18);
   });
 
   it.each(endpoints)("$name sends GET $raw", async ({ call, path, query, raw }) => {
@@ -636,16 +653,16 @@ describe("getPlants", () => {
     expect(result.infos.map((p) => p.id)).toEqual([PLANT_ID, 123457]);
   });
 
-  // PlantInfo.createAt (and the other createAt/joinDate/updateAt fields in
-  // src/types) is declared as Date, but nothing revives the JSON string.
-  it("returns date fields typed as Date as plain strings", async () => {
+  it("returns createAt and updateAt as the strings the API sends, matching their declared type", async () => {
     const client = authedClient();
     mockGet("/api/v1/plants", { page: "1", limit: "10" }, ok(plants));
 
     const result = await client.getPlants();
+    const createAt: string = result.infos[0].createAt;
+    const updateAt: string = result.infos[0].updateAt;
 
-    expect(typeof result.infos[0].createAt).toBe("string");
-    expect(result.infos[0].createAt).toBe("2022-06-01T08:20:00.000+00:00");
+    expect(createAt).toBe("2022-06-01T08:20:00.000+00:00");
+    expect(updateAt).toBe("2024-03-09T11:58:12Z");
   });
 });
 
@@ -940,76 +957,142 @@ describe("getGridRealtime", () => {
   });
 });
 
-// Values are interpolated into the URL with no encodeURIComponent, so only
-// the WHATWG URL parser's own escaping applies. These pin what goes out today.
+// Serial numbers are caller-supplied strings, so the client passes them through
+// encodeURIComponent before putting them in the path or the query.
 describe("values that need URL encoding", () => {
-  it("percent-encodes a space but leaves a slash, adding a path segment", async () => {
-    const url = await requestedUrl((c) => c.getGridRealtime("SN 12/34"));
+  const specials = [
+    { label: "a hash", sn: "a#frag", encoded: "a%23frag" },
+    { label: "a question mark", sn: "a?b", encoded: "a%3Fb" },
+    { label: "an ampersand and equals sign", sn: "A&B=C", encoded: "A%26B%3DC" },
+    { label: "a slash", sn: "12/34", encoded: "12%2F34" },
+    { label: "a percent sign", sn: "a%20b", encoded: "a%2520b" },
+    { label: "a plus", sn: "a+b", encoded: "a%2Bb" },
+    { label: "a space", sn: "SN 12", encoded: "SN%2012" },
+    { label: "non-ASCII characters", sn: "ü1-日本", encoded: "%C3%BC1-%E6%97%A5%E6%9C%AC" },
+    { label: "every special character at once", sn: "#?&/%+ ü", encoded: "%23%3F%26%2F%25%2B%20%C3%BC" },
+    { label: "an injected query parameter", sn: "A&type=5 x", encoded: "A%26type%3D5%20x" },
+    { label: "a dot-segment traversal", sn: "../../user?lan=en#", encoded: "..%2F..%2Fuser%3Flan%3Den%23" },
+    { label: "the oauth/token auth path", sn: "oauth/token", encoded: "oauth%2Ftoken" },
+    { label: "the oauth/token/new auth path", sn: "oauth/token/new", encoded: "oauth%2Ftoken%2Fnew" },
+    { label: "the anonymous/publicKey auth path", sn: "anonymous/publicKey", encoded: "anonymous%2FpublicKey" },
+  ];
 
-    expect(url).toBe(`${BASE}/api/v1/inverter/grid/SN%2012/34/realtime?sn=SN%2012/34`);
+  it.each(specials)("the fixture for $label is what encodeURIComponent produces", ({ sn, encoded }) => {
+    expect(encodeURIComponent(sn)).toBe(encoded);
   });
 
-  it("percent-encodes non-ASCII characters as UTF-8", async () => {
-    const url = await requestedUrl((c) => c.getGridRealtime("ü1"));
+  describe("getGridRealtime serial number", () => {
+    it.each(specials)("encodes $label in both the path and the sn parameter", async ({ sn, encoded }) => {
+      const url = await requestedUrl((c) => c.getGridRealtime(sn));
 
-    expect(url).toBe(`${BASE}/api/v1/inverter/grid/%C3%BC1/realtime?sn=%C3%BC1`);
+      expect(url).toBe(`${BASE}/api/v1/inverter/grid/${encoded}/realtime?sn=${encoded}`);
+
+      // The serial number stays one path segment and one query value.
+      const parsed = new URL(url as string);
+      expect(parsed.pathname).toBe(`/api/v1/inverter/grid/${encoded}/realtime`);
+      expect(parsed.pathname.split("/")).toHaveLength(7);
+      expect(decodeURIComponent(parsed.pathname.split("/")[5])).toBe(sn);
+      expect(parsed.search).toBe(`?sn=${encoded}`);
+      expect(Array.from(parsed.searchParams.keys())).toEqual(["sn"]);
+      expect(parsed.hash).toBe("");
+    });
+
+    it.each(specials)("authenticates and sends the Bearer token for $label", async ({ sn, encoded }) => {
+      const auth = mockAuth({ access_token: TOKEN });
+      const client = new Client(USERNAME, PASSWORD);
+      const api = mockAnyGet(ok(gridSinglePhase));
+
+      expect(await client.getGridRealtime(sn)).toEqual(gridSinglePhase);
+
+      expect(auth.scope.isDone()).toBe(true);
+      expect(api.scope.isDone()).toBe(true);
+      expect(api.url).toBe(`${BASE}/api/v1/inverter/grid/${encoded}/realtime?sn=${encoded}`);
+      expect(api.headers?.authorization).toBe(`Bearer ${TOKEN}`);
+      expect(nock.pendingMocks()).toEqual([]);
+    });
+
+    it("matches an exact nock path and decoded query for a serial number full of special characters", async () => {
+      const client = authedClient();
+      const api = mockGet(
+        "/api/v1/inverter/grid/%23%3F%26%2F%25%2B%20%C3%BC/realtime",
+        { sn: "#?&/%+ ü" },
+        ok(gridSinglePhase)
+      );
+
+      expect(await client.getGridRealtime("#?&/%+ ü")).toEqual(gridSinglePhase);
+      expect(api.scope.isDone()).toBe(true);
+      expect(api.url).toBe(
+        `${BASE}/api/v1/inverter/grid/%23%3F%26%2F%25%2B%20%C3%BC/realtime?sn=%23%3F%26%2F%25%2B%20%C3%BC`
+      );
+    });
+
+    it("sends an empty serial number as an empty path segment and empty sn", async () => {
+      expect(await requestedUrl((c) => c.getGridRealtime(""))).toBe(`${BASE}/api/v1/inverter/grid//realtime?sn=`);
+    });
   });
 
-  it("does not escape a percent sign or plus, so a literal %20 is read as a space by the server", async () => {
-    const url = await requestedUrl((c) => c.getGridRealtime("a%20+b"));
+  describe("getInverters sn filter", () => {
+    const rawFor = (encoded: string) =>
+      `/api/v1/plant/${PLANT_ID}/inverters?page=1&limit=10&status=-1&sn=${encoded}&id=${PLANT_ID}&type=-2`;
 
-    expect(url).toBe(`${BASE}/api/v1/inverter/grid/a%20+b/realtime?sn=a%20+b`);
+    it.each(specials)("encodes $label in the sn parameter", async ({ sn, encoded }) => {
+      const url = await requestedUrl((c) => c.getInverters(PLANT_ID, 1, 10, -1, sn));
+
+      expect(url).toBe(BASE + rawFor(encoded));
+
+      // Nothing leaks out of the sn value into the path or the other parameters.
+      const parsed = new URL(url as string);
+      expect(parsed.pathname).toBe(`/api/v1/plant/${PLANT_ID}/inverters`);
+      expect(parsed.hash).toBe("");
+      expect(Array.from(parsed.searchParams.entries())).toEqual([
+        ["page", "1"],
+        ["limit", "10"],
+        ["status", "-1"],
+        ["sn", sn],
+        ["id", String(PLANT_ID)],
+        ["type", "-2"],
+      ]);
+    });
+
+    it.each(specials)("authenticates and sends the Bearer token for $label", async ({ sn, encoded }) => {
+      const auth = mockAuth({ access_token: TOKEN });
+      const client = new Client(USERNAME, PASSWORD);
+      const api = mockAnyGet(ok(inverters));
+
+      expect(await client.getInverters(PLANT_ID, 1, 10, -1, sn)).toEqual(inverters);
+
+      expect(auth.scope.isDone()).toBe(true);
+      expect(api.scope.isDone()).toBe(true);
+      expect(api.url).toBe(BASE + rawFor(encoded));
+      expect(api.headers?.authorization).toBe(`Bearer ${TOKEN}`);
+      expect(nock.pendingMocks()).toEqual([]);
+    });
+
+    it("matches nock's exact decoded query for an sn filter full of special characters", async () => {
+      const client = authedClient();
+      const api = mockGet(
+        `/api/v1/plant/${PLANT_ID}/inverters`,
+        { page: "1", limit: "10", status: "-1", sn: "#?&/%+ ü", id: String(PLANT_ID), type: "-2" },
+        ok(inverters)
+      );
+
+      expect(await client.getInverters(PLANT_ID, 1, 10, -1, "#?&/%+ ü")).toEqual(inverters);
+      expect(api.scope.isDone()).toBe(true);
+    });
   });
 
-  it("lets an ampersand in the serial number split the sn query parameter", async () => {
-    const url = new URL((await requestedUrl((c) => c.getGridRealtime("A&B=C"))) as string);
-
-    expect(url.pathname).toBe("/api/v1/inverter/grid/A&B=C/realtime");
-    expect(url.search).toBe("?sn=A&B=C");
-    expect(url.searchParams.get("sn")).toBe("A");
-    expect(url.searchParams.get("B")).toBe("C");
-  });
-
-  it("truncates the path at a question mark in the serial number", async () => {
-    const url = new URL((await requestedUrl((c) => c.getGridRealtime("a?b"))) as string);
-
-    expect(url.pathname).toBe("/api/v1/inverter/grid/a");
-    expect(url.search).toBe("?b/realtime?sn=a?b");
-  });
-
-  it("drops everything after a hash, requesting a different resource with no sn", async () => {
-    const url = await requestedUrl((c) => c.getGridRealtime("a#frag"));
-
-    expect(url).toBe(`${BASE}/api/v1/inverter/grid/a`);
-  });
-
-  it("lets an sn filter in getInverters inject extra query parameters", async () => {
-    const url = new URL((await requestedUrl((c) => c.getInverters(PLANT_ID, 1, 10, -1, "A&type=5 x"))) as string);
-
-    expect(url.search).toBe(`?page=1&limit=10&status=-1&sn=A&type=5%20x&id=${PLANT_ID}&type=-2`);
-    expect(url.searchParams.get("sn")).toBe("A");
-    expect(url.searchParams.getAll("type")).toEqual(["5 x", "-2"]);
-  });
-
-  it("sends an empty serial number as an empty path segment and empty sn", async () => {
-    expect(await requestedUrl((c) => c.getGridRealtime(""))).toBe(`${BASE}/api/v1/inverter/grid//realtime?sn=`);
-  });
-
-  // The request interceptor decides whether to attach a token with a substring
-  // test on the whole URL, so a caller-supplied value that happens to contain
-  // an auth path makes a data request go out unauthenticated.
+  // encodeURIComponent rejects a lone surrogate, and the URL is built before the request starts.
   it.each([
-    { label: "oauth/token in a getInverters sn filter", call: (c: Client) => c.getInverters(PLANT_ID, 1, 10, -1, "oauth/token") },
-    { label: "anonymous/publicKey in a getGridRealtime serial number", call: (c: Client) => c.getGridRealtime("anonymous/publicKey") },
-  ])("skips authentication and the Bearer header for $label", async ({ call }) => {
+    { name: "getGridRealtime", call: (c: Client) => c.getGridRealtime("SN\uD800") },
+    { name: "getInverters", call: (c: Client) => c.getInverters(PLANT_ID, 1, 10, -1, "SN\uD800") },
+  ])("$name rejects with a URIError for a lone surrogate without making any request", async ({ call }) => {
+    const auth = mockAuth();
     const client = new Client(USERNAME, PASSWORD);
     const api = mockAnyGet();
 
-    await call(client);
-
-    expect(api.scope.isDone()).toBe(true);
-    expect(api.headers).toBeDefined();
-    expect(api.headers).not.toHaveProperty("authorization");
+    await expect(call(client)).rejects.toBeInstanceOf(URIError);
+    expect(api.scope.isDone()).toBe(false);
+    expect(auth.scope.isDone()).toBe(false);
   });
 
   it("matches a plain serial number through nock's exact query matching when it contains a dash and dot", async () => {
@@ -1037,24 +1120,123 @@ describe("values that need URL encoding", () => {
   });
 });
 
-// The response interceptor carries a "TODO: Handle success = false here?", so
-// failed envelopes are indistinguishable from successful ones to the caller.
-describe("unsuccessful or empty envelopes", () => {
-  it("returns data from a success:false envelope without throwing", async () => {
-    const client = authedClient();
-    mockGet("/api/v1/user", { lan: "en" }, { code: 102, msg: "No Permissions", success: false, data: null });
+/** Runs a call that is expected to reject and returns what it rejected with. */
+async function rejection(promise: Promise<unknown>): Promise<any> {
+  return promise.then(
+    (value) => {
+      throw new Error(`Expected a rejection but resolved with ${JSON.stringify(value)}`);
+    },
+    (error) => error
+  );
+}
 
-    await expect(client.getUser()).resolves.toBeNull();
+// A success:false envelope on a 200 is an API-level failure and surfaces as an ApiError.
+describe("unsuccessful or empty envelopes", () => {
+  it.each(endpoints)("$name throws ApiError for success:false with null data", async ({ call, path, query }) => {
+    const auth = mockAuth({ access_token: TOKEN });
+    const client = new Client(USERNAME, PASSWORD);
+    const api = mockGet(path, query, { code: 102, msg: "No Permissions", success: false, data: null });
+
+    const error = await rejection(call(client));
+
+    expect(error).toBeInstanceOf(ApiError);
+    expect(error).toBeInstanceOf(Error);
+    expect(error.name).toBe("ApiError");
+    expect(error.message).toBe("No Permissions");
+    expect(error.code).toBe(102);
+    expect(error.isAxiosError).toBeUndefined();
+    // One token exchange and one request: no retry and no re-authentication.
+    expect(auth.scope.isDone()).toBe(true);
+    expect(api.scope.isDone()).toBe(true);
+    expect(nock.pendingMocks()).toEqual([]);
   });
 
-  it.each(endpoints)("$name returns a populated data field even when success is false", async ({ call, path, query, data }) => {
+  it.each(endpoints)("$name throws ApiError for success:false even when data is populated", async ({ call, path, query, data }) => {
     const client = authedClient();
-    mockGet(path, query, { code: 500, msg: "Partial", success: false, data });
+    const api = mockGet(path, query, { code: 500, msg: "Partial", success: false, data });
+
+    const error = await rejection(call(client));
+
+    expect(error).toBeInstanceOf(ApiError);
+    expect(error.name).toBe("ApiError");
+    expect(error.message).toBe("Partial");
+    expect(error.code).toBe(500);
+    expect(api.scope.isDone()).toBe(true);
+    expect(nock.pendingMocks()).toEqual([]);
+  });
+
+  it.each(endpoints)("$name falls back to 'Request failed' when a success:false envelope has no msg", async ({ call, path, query, data }) => {
+    const client = authedClient();
+    const api = mockGet(path, query, { code: 7, success: false, data });
+
+    const error = await rejection(call(client));
+
+    expect(error).toBeInstanceOf(ApiError);
+    expect(error.name).toBe("ApiError");
+    expect(error.message).toBe("Request failed");
+    expect(error.code).toBe(7);
+    expect(api.scope.isDone()).toBe(true);
+  });
+
+  it.each([
+    { label: "an empty msg", body: { code: 9, msg: "", success: false, data: null }, message: "Request failed", code: 9 },
+    { label: "a null msg", body: { code: 9, msg: null, success: false, data: null }, message: "Request failed", code: 9 },
+    { label: "no msg, code or data", body: { success: false }, message: "Request failed", code: undefined },
+    { label: "a code of 0", body: { code: 0, msg: "Nope", success: false, data: 5 }, message: "Nope", code: 0 },
+    { label: "the msg 'Success'", body: { code: 0, msg: "Success", success: false, data: 5 }, message: "Success", code: 0 },
+  ])("throws ApiError for a success:false envelope with $label", async ({ body, message, code }) => {
+    const client = authedClient();
+    mockGet("/api/v1/message/count", undefined, body);
+
+    const error = await rejection(client.getMessagesCount());
+
+    expect(error).toBeInstanceOf(ApiError);
+    expect(error.name).toBe("ApiError");
+    expect(error.message).toBe(message);
+    expect(error.code).toBe(code);
+    expect("code" in error).toBe(true);
+  });
+
+  it("keeps the session after an ApiError and serves the next call with the same token", async () => {
+    const auth = mockAuth({ access_token: TOKEN });
+    const client = new Client(USERNAME, PASSWORD);
+    mockGet("/api/v1/message/count", undefined, { code: 102, msg: "No Permissions", success: false, data: null });
+    const second = mockGet("/api/v1/message/count", undefined, ok(4));
+
+    await expect(client.getMessagesCount()).rejects.toBeInstanceOf(ApiError);
+    // mockAuth registers a single exchange, so a re-authentication here would fail the call.
+    expect(await client.getMessagesCount()).toBe(4);
+
+    expect(auth.scope.isDone()).toBe(true);
+    expect(second.scope.isDone()).toBe(true);
+    expect(nock.pendingMocks()).toEqual([]);
+  });
+
+  it.each(endpoints)("$name returns data normally from an envelope with no success field", async ({ call, path, query, data }) => {
+    const client = authedClient();
+    const api = mockGet(path, query, { code: 0, msg: "Success", data });
 
     expect(await call(client)).toStrictEqual(data);
+    expect(api.scope.isDone()).toBe(true);
   });
 
-  it.each(endpoints)("$name resolves to null when data is null", async ({ call, path, query }) => {
+  it("returns data when there is no success field, whatever code and msg say", async () => {
+    const client = authedClient();
+    mockGet("/api/v1/message/count", undefined, { code: 102, msg: "No Permissions", data: 6 });
+
+    await expect(client.getMessagesCount()).resolves.toBe(6);
+  });
+
+  it("only treats a literal false as failure, not other falsy success values", async () => {
+    const client = authedClient();
+    mockGet("/api/v1/message/count", undefined, { code: 1, msg: "Odd", success: null, data: 1 });
+    mockGet("/api/v1/message/count", undefined, { code: 1, msg: "Odd", success: 0, data: 2 });
+
+    expect(await client.getMessagesCount()).toBe(1);
+    expect(await client.getMessagesCount()).toBe(2);
+  });
+
+  it.each(endpoints)("$name resolves to null when a success:true envelope has null data", async ({ call, path, query }) => {
     const client = authedClient();
     mockGet(path, query, ok(null));
 
@@ -1138,8 +1320,8 @@ describe("default request headers", () => {
 });
 
 describe("base URL and session reuse", () => {
-  it("uses https://api.sunsynk.net/ by default", () => {
-    expect((new Client(USERNAME, PASSWORD) as any)._client.defaults.baseURL).toBe("https://api.sunsynk.net/");
+  it("uses https://api.sunsynk.net by default", () => {
+    expect((new Client(USERNAME, PASSWORD) as any)._client.defaults.baseURL).toBe("https://api.sunsynk.net");
   });
 
   it.each([
@@ -1201,16 +1383,29 @@ describe("base URL and session reuse", () => {
     expect(hits).toBe(1);
   });
 
-  // There is no lock around the token exchange, so calls made together on a
-  // fresh client each fetch the public key and request a token of their own.
-  it("runs one token exchange per call when the first calls are concurrent", async () => {
-    mockAuth({ access_token: TOKEN });
-    mockAuth({ access_token: TOKEN });
-    mockAuth({ access_token: TOKEN });
+  it("shares one token exchange between concurrent first calls", async () => {
+    // Offer three of each auth request so that an exchange per call would be served and counted.
+    let keyFetches = 0;
+    let tokenRequests = 0;
+    nock(BASE)
+      .get("/anonymous/publicKey")
+      .query(true)
+      .times(3)
+      .reply(200, () => {
+        keyFetches += 1;
+        return ok(PUBLIC_KEY);
+      });
+    nock(BASE)
+      .post("/oauth/token/new")
+      .times(3)
+      .reply(200, () => {
+        tokenRequests += 1;
+        return tokenResponse({ access_token: `${TOKEN}-${tokenRequests}` });
+      });
     const client = new Client(USERNAME, PASSWORD);
-    mockGet(`/api/v1/plant/${PLANT_ID}/eventCount`, undefined, ok(eventCount));
-    mockGet(`/api/v1/plant/${PLANT_ID}/inverterCount`, undefined, ok(inverterCount));
-    mockGet("/api/v1/message/count", undefined, ok(7));
+    const first = mockGet(`/api/v1/plant/${PLANT_ID}/eventCount`, undefined, ok(eventCount), `${TOKEN}-1`);
+    const second = mockGet(`/api/v1/plant/${PLANT_ID}/inverterCount`, undefined, ok(inverterCount), `${TOKEN}-1`);
+    const third = mockGet("/api/v1/message/count", undefined, ok(7), `${TOKEN}-1`);
 
     const results = await Promise.all([
       client.getEventCount(PLANT_ID),
@@ -1219,12 +1414,44 @@ describe("base URL and session reuse", () => {
     ]);
 
     expect(results).toEqual([eventCount, inverterCount, 7]);
+    expect(keyFetches).toBe(1);
+    expect(tokenRequests).toBe(1);
+    expect(first.scope.isDone() && second.scope.isDone() && third.scope.isDone()).toBe(true);
+    expect([first, second, third].map((c) => c.headers?.authorization)).toEqual([
+      `Bearer ${TOKEN}-1`,
+      `Bearer ${TOKEN}-1`,
+      `Bearer ${TOKEN}-1`,
+    ]);
+  });
+
+  it("starts a fresh token exchange for a later call after a shared one failed", async () => {
+    const failedKey = nock(BASE).get("/anonymous/publicKey").query(true).reply(503, { code: 503, msg: "Unavailable", success: false });
+    const client = new Client(USERNAME, PASSWORD);
+
+    const failures = await Promise.all([
+      rejection(client.getEventCount(PLANT_ID)),
+      rejection(client.getMessagesCount()),
+    ]);
+
+    // Both callers get the one shared failure; only one key fetch was registered.
+    expect(failures.map((e) => [e.name, e.message, e.code, e.status])).toEqual([
+      ["AuthenticationError", "Unavailable", 503, 503],
+      ["AuthenticationError", "Unavailable", 503, 503],
+    ]);
+    expect(failedKey.isDone()).toBe(true);
+
+    const auth = mockAuth({ access_token: TOKEN });
+    const api = mockGet("/api/v1/message/count", undefined, ok(2));
+
+    expect(await client.getMessagesCount()).toBe(2);
+    expect(auth.scope.isDone()).toBe(true);
+    expect(api.scope.isDone()).toBe(true);
     expect(nock.pendingMocks()).toEqual([]);
   });
 
   it("serves concurrent calls to different endpoints with their own payloads", async () => {
     const client = authedClient();
-    // Prime the token first: concurrent first calls would each start their own token exchange.
+    // Hold a token already, so this is about the data requests alone.
     mockGet("/api/v1/message/count", undefined, ok(0));
     await client.getMessagesCount();
 

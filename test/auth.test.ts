@@ -179,19 +179,143 @@ describe("credential authentication flow", () => {
     expect(nock.isDone()).toBe(true);
   });
 
-  // Concern: there is no in-flight de-duplication, so parallel first calls each
-  // run a complete credential exchange.
-  it("authenticates once per concurrent call when no token is held yet", async () => {
-    mockAuth({ access_token: "tok-a" });
-    mockAuth({ access_token: "tok-b" });
-    const api = mockApi(2);
+  it("strips every trailing slash of a custom base URL for the auth endpoints", async () => {
+    const order: string[] = [];
+    const auth = nock("https://custom.example.test")
+      .get("/anonymous/publicKey")
+      .query(true)
+      .reply(200, () => {
+        order.push("publicKey");
+        return ok(PUBLIC_KEY);
+      })
+      .post("/oauth/token/new")
+      .reply(200, () => {
+        order.push("token");
+        return tokenResponse({ access_token: "tok-slashes" });
+      });
+    // Only the auth endpoints are under test here: axios itself joins the base
+    // URL for data calls, so the data path is matched loosely.
+    nock("https://custom.example.test", { reqheaders: { authorization: "Bearer tok-slashes" } })
+      .get(/^\/+api\/v1\/message\/count$/)
+      .reply(200, () => {
+        order.push("api");
+        return ok(3);
+      });
+
+    const client = new Client(USERNAME, PASSWORD, undefined, "https://custom.example.test///");
+
+    expect(await client.getMessagesCount()).toBe(3);
+    expect(order).toEqual(["publicKey", "token", "api"]);
+    expect(auth.isDone()).toBe(true);
+  });
+});
+
+describe("single-flight authentication", () => {
+  /** Mocks up to `times` key fetches and token calls, counting how many are actually made. */
+  function countingAuth(tokenStatus: number, tokenBody: () => nock.Body, times: number = 3) {
+    const counts = { publicKey: 0, token: 0 };
+    nock(BASE)
+      .get("/anonymous/publicKey")
+      .query(true)
+      .times(times)
+      .reply(200, () => {
+        counts.publicKey++;
+        return ok(PUBLIC_KEY);
+      });
+    nock(BASE)
+      .post("/oauth/token/new")
+      .times(times)
+      .reply(tokenStatus, () => {
+        counts.token++;
+        return tokenBody();
+      });
+    return counts;
+  }
+
+  it("shares one credential exchange between concurrent first calls", async () => {
+    const counts = countingAuth(200, () => tokenResponse({ access_token: `tok-${counts.token}` }));
+    const api = nock(BASE, { reqheaders: { authorization: "Bearer tok-1" } })
+      .get("/api/v1/message/count")
+      .times(3)
+      .reply(200, ok(3));
+    const { provider, calls } = recordingProvider();
+    const client = new Client(USERNAME, PASSWORD, provider);
+
+    const results = await Promise.all([
+      client.getMessagesCount(),
+      client.getMessagesCount(),
+      client.getMessagesCount(),
+    ]);
+
+    expect(results).toEqual([3, 3, 3]);
+    expect(counts).toEqual({ publicKey: 1, token: 1 });
+    expect(calls).toEqual(["refresh-token-1"]);
+    expect(api.isDone()).toBe(true);
+  });
+
+  it("shares one exchange between concurrent calls to different endpoints", async () => {
+    const counts = countingAuth(200, () => tokenResponse({ access_token: "tok-shared" }));
+    const scope = nock(BASE, { reqheaders: { authorization: "Bearer tok-shared" } })
+      .get("/api/v1/message/count")
+      .reply(200, ok(3))
+      .get("/api/v1/plant/7/eventCount")
+      .reply(200, ok({ warning: 1 }));
     const client = new Client(USERNAME, PASSWORD);
 
-    const results = await Promise.all([client.getMessagesCount(), client.getMessagesCount()]);
+    const results = await Promise.all([client.getMessagesCount(), client.getEventCount(7)]);
 
-    expect(results).toEqual([3, 3]);
+    expect(results).toEqual([3, { warning: 1 }]);
+    expect(counts).toEqual({ publicKey: 1, token: 1 });
+    expect(scope.isDone()).toBe(true);
+  });
+
+  it("rejects every concurrent first call with the same error from one failed exchange", async () => {
+    const counts = countingAuth(200, () => ({ code: 102, msg: "Invalid username or password", success: false }));
+    const api = mockApi();
+    const client = new Client(USERNAME, PASSWORD);
+
+    const errors = await Promise.all([
+      failure(client.getMessagesCount()),
+      failure(client.getMessagesCount()),
+      failure(client.getMessagesCount()),
+    ]);
+
+    expect(counts).toEqual({ publicKey: 1, token: 1 });
+    expect(errors[0]).toBeInstanceOf(AuthenticationError);
+    expect(errors[0].message).toBe("Invalid username or password");
+    expect(errors[0].code).toBe(102);
+    expect(errors[1]).toBe(errors[0]);
+    expect(errors[2]).toBe(errors[0]);
+    expect(api.isDone()).toBe(false);
+  });
+
+  it("starts a fresh exchange on the next call after a shared failure", async () => {
+    let fail = true;
+    const counts = countingAuth(200, () =>
+      fail ? { code: 102, msg: "Invalid username or password", success: false } : tokenResponse()
+    );
+    const api = mockApi();
+    const client = new Client(USERNAME, PASSWORD);
+    await Promise.all([failure(client.getMessagesCount()), failure(client.getMessagesCount())]);
+    expect(counts).toEqual({ publicKey: 1, token: 1 });
+
+    fail = false;
+
+    expect(await client.getMessagesCount()).toBe(3);
+    expect(counts).toEqual({ publicKey: 2, token: 2 });
     expect(api.isDone()).toBe(true);
-    expect(nock.pendingMocks()).toEqual([]);
+  });
+
+  it("does not start another exchange for calls made after the shared one has finished", async () => {
+    const counts = countingAuth(200, () => tokenResponse());
+    const api = mockApi(3);
+    const client = new Client(USERNAME, PASSWORD);
+
+    await Promise.all([client.getMessagesCount(), client.getMessagesCount()]);
+    await client.getMessagesCount();
+
+    expect(counts).toEqual({ publicKey: 1, token: 1 });
+    expect(api.isDone()).toBe(true);
   });
 });
 
@@ -272,10 +396,28 @@ describe("token request", () => {
     expect(sign).not.toBe(md5(`nonce=${nonce}&source=sunsynkPOWER_VIEW`));
   });
 
-  it("always sends client_id csp-web, ignoring the constructor's clientId", async () => {
+  it("sends the constructor's clientId as client_id in the password grant", async () => {
     const seen = mockFullExchange();
 
     await new Client(USERNAME, PASSWORD, undefined, undefined, "my-client").getMessagesCount();
+
+    expect(seen.tokenBody.client_id).toBe("my-client");
+    expect(seen.tokenBody.grant_type).toBe("password");
+    expect(Object.keys(seen.tokenBody)).toEqual([
+      "sign",
+      "nonce",
+      "username",
+      "password",
+      "grant_type",
+      "client_id",
+      "source",
+    ]);
+  });
+
+  it("defaults client_id to csp-web when the clientId argument is undefined", async () => {
+    const seen = mockFullExchange();
+
+    await new Client(USERNAME, PASSWORD, undefined, undefined, undefined).getMessagesCount();
 
     expect(seen.tokenBody.client_id).toBe("csp-web");
   });
@@ -348,18 +490,52 @@ describe("password encryption", () => {
     expect(decryptPassword(encrypted)).toBe("direct");
   });
 
-  // Concern: a password longer than the RSA block allows (245 bytes for a
-  // 2048-bit key) surfaces a raw OpenSSL error instead of an AuthenticationError.
-  it("throws a non-AuthenticationError and sends no token request for an over-long password", async () => {
+  it("encrypts a password of exactly the largest size the RSA block allows", async () => {
+    const password = "x".repeat(245);
+    const seen = mockFullExchange();
+
+    await new Client(USERNAME, password).getMessagesCount();
+
+    expect(decryptPassword(seen.tokenBody.password)).toBe(password);
+  });
+
+  it.each([
+    ["one byte over the RSA block limit", "x".repeat(246)],
+    ["far over the RSA block limit", "x".repeat(300)],
+    ["over the limit only once UTF-8 encoded", "é".repeat(123)],
+  ])("throws AuthenticationError and sends no token request for a password %s", async (_label, password) => {
     const publicKey = mockPublicKey();
     const token = nock(BASE).post("/oauth/token/new").reply(200, tokenResponse());
+    const { provider, calls } = recordingProvider();
+    const client = new Client(USERNAME, password, provider);
 
-    const error = await failure(new Client(USERNAME, "x".repeat(300)).getMessagesCount());
+    const error = await failure(client.getMessagesCount());
 
-    expect(error).toBeInstanceOf(Error);
-    expect(error).not.toBeInstanceOf(AuthenticationError);
+    expect(error).toBeInstanceOf(AuthenticationError);
+    expect(error.name).toBe("AuthenticationError");
+    expect(error.message).toMatch(/^Unable to encrypt password: ./);
+    expect(error.code).toBeUndefined();
+    expect(error.status).toBeUndefined();
     expect(publicKey.isDone()).toBe(true);
     expect(token.isDone()).toBe(false);
+    expect((client as any)._accessToken).toBeUndefined();
+    expect(calls).toEqual([]);
+  });
+
+  it("encryptPassword throws AuthenticationError for invalid key material", () => {
+    const client = new Client(USERNAME, PASSWORD);
+
+    let error: any;
+    try {
+      (client as any).encryptPassword("not-a-real-key", PASSWORD);
+    } catch (caught) {
+      error = caught;
+    }
+
+    expect(error).toBeInstanceOf(AuthenticationError);
+    expect(error.message).toMatch(/^Unable to encrypt password: ./);
+    expect(error.code).toBeUndefined();
+    expect(error.status).toBeUndefined();
   });
 });
 
@@ -505,6 +681,7 @@ describe("missing credentials", () => {
     expect(error.name).toBe("AuthenticationError");
     expect(error.message).toBe("No credentials set");
     expect(error.code).toBeUndefined();
+    expect(error.status).toBeUndefined();
     expect(publicKey.isDone()).toBe(false);
   });
 
@@ -542,6 +719,7 @@ describe("token endpoint rejects with HTTP 200", () => {
     expect(error).toBeInstanceOf(AuthenticationError);
     expect(error.message).toBe("Invalid username or password");
     expect(error.code).toBe(102);
+    expect(error.status).toBeUndefined();
     expect(api.isDone()).toBe(false);
   });
 
@@ -553,6 +731,7 @@ describe("token endpoint rejects with HTTP 200", () => {
     expect(error).toBeInstanceOf(AuthenticationError);
     expect(error.message).toBe("Pending");
     expect(error.code).toBe(7);
+    expect(error.status).toBeUndefined();
   });
 
   it("throws AuthenticationError('Success') when msg is 'Success' but success is false", async () => {
@@ -583,26 +762,74 @@ describe("token endpoint rejects with HTTP 200", () => {
     expect(error).toBeInstanceOf(AuthenticationError);
     expect(error.message).toBe("Nope");
     expect(error.code).toBeUndefined();
+    expect(error.status).toBeUndefined();
   });
 });
 
 describe("token endpoint returns a malformed success", () => {
-  // Concern: the token payload is not validated. A success envelope without
-  // `data` fails on property access with a TypeError, not an AuthenticationError.
-  it("throws a TypeError and stores nothing when a success response has no data", async () => {
-    const token = mockTokenReply(200, { code: 0, msg: "Success", success: true });
+  const { data: validData } = tokenResponse();
+
+  it.each<[string, Record<string, unknown>]>([
+    ["has no data", { code: 0, msg: "Success", success: true }],
+    ["has null data", ok(null)],
+    ["has no access_token", ok({ ...validData, access_token: undefined })],
+    ["has an empty access_token", ok({ ...validData, access_token: "" })],
+    ["has a non-string access_token", ok({ ...validData, access_token: 12345 })],
+    ["has no expires_in", ok({ ...validData, expires_in: undefined })],
+    ["has a null expires_in", ok({ ...validData, expires_in: null })],
+    ["has a numeric-string expires_in", ok({ ...validData, expires_in: "3600" })],
+  ])("throws AuthenticationError('Malformed token response') and stores nothing when a success response %s", async (_label, body) => {
+    const token = mockTokenReply(200, body);
     const api = mockApi();
     const { provider, calls } = recordingProvider();
     const client = new Client(USERNAME, PASSWORD, provider);
 
     const error = await failure(client.getMessagesCount());
 
-    expect(error).toBeInstanceOf(TypeError);
-    expect(error).not.toBeInstanceOf(AuthenticationError);
+    expect(error).toBeInstanceOf(AuthenticationError);
+    expect(error.name).toBe("AuthenticationError");
+    expect(error.message).toBe("Malformed token response");
+    expect(error.code).toBeUndefined();
+    expect(error.status).toBeUndefined();
     expect(token.isDone()).toBe(true);
     expect(api.isDone()).toBe(false);
     expect((client as any)._accessToken).toBeUndefined();
+    expect((client as any)._accessTokenExpiresAt).toBeUndefined();
     expect(calls).toEqual([]);
+  });
+
+  it("keeps the previous token and expiry when a later exchange is malformed", async () => {
+    freezeTime();
+    mockAuth({ access_token: "tok-old", expires_in: 3600 });
+    mockApi();
+    const client = new Client(USERNAME, PASSWORD, forgetfulProvider());
+    await client.getMessagesCount();
+
+    vi.setSystemTime(NOW.getTime() + 3600 * 1000);
+    mockTokenReply(200, ok({ ...validData, access_token: "tok-new", expires_in: "soon" }));
+    const api = mockApi();
+
+    const error = await failure(client.getMessagesCount());
+
+    expect(error).toBeInstanceOf(AuthenticationError);
+    expect(error.message).toBe("Malformed token response");
+    expect((client as any)._accessToken).toBe("tok-old");
+    expect((client as any)._accessTokenExpiresAt.getTime()).toBe(NOW.getTime() + 3600 * 1000);
+    expect(api.isDone()).toBe(false);
+  });
+
+  it("can authenticate on a later call after a malformed response", async () => {
+    mockTokenReply(200, { code: 0, msg: "Success", success: true });
+    const client = new Client(USERNAME, PASSWORD);
+    expect((await failure(client.getMessagesCount())).message).toBe("Malformed token response");
+
+    mockAuth({ access_token: "tok-good" });
+    const api = nock(BASE, { reqheaders: { authorization: "Bearer tok-good" } })
+      .get("/api/v1/message/count")
+      .reply(200, ok(3));
+
+    expect(await client.getMessagesCount()).toBe(3);
+    expect(api.isDone()).toBe(true);
   });
 });
 
@@ -613,8 +840,10 @@ describe("token endpoint HTTP errors", () => {
     const error = await failure(new Client(USERNAME, PASSWORD).getMessagesCount());
 
     expect(error).toBeInstanceOf(AuthenticationError);
+    expect(error.name).toBe("AuthenticationError");
     expect(error.message).toBe("Server says no");
     expect(error.code).toBe(4242);
+    expect(error.status).toBe(status);
   });
 
   it.each([400, 401, 500])("falls back to the axios message and HTTP status for %i with no body", async (status) => {
@@ -625,6 +854,7 @@ describe("token endpoint HTTP errors", () => {
     expect(error).toBeInstanceOf(AuthenticationError);
     expect(error.message).toBe(`Request failed with status code ${status}`);
     expect(error.code).toBe(status);
+    expect(error.status).toBe(status);
   });
 
   it("falls back to the HTTP status when the body has msg but no code", async () => {
@@ -634,6 +864,7 @@ describe("token endpoint HTTP errors", () => {
 
     expect(error.message).toBe("Bad request body");
     expect(error.code).toBe(400);
+    expect(error.status).toBe(400);
   });
 
   it("falls back to the axios message when the body has code but no msg", async () => {
@@ -643,16 +874,28 @@ describe("token endpoint HTTP errors", () => {
 
     expect(error.message).toBe("Request failed with status code 500");
     expect(error.code).toBe(9001);
+    expect(error.status).toBe(500);
   });
 
-  // Concern: `errorData?.code || status` treats a body code of 0 as absent.
-  it("replaces a body code of 0 with the HTTP status", async () => {
+  it("preserves a body code of 0 and reports the HTTP status separately", async () => {
     mockTokenReply(400, { code: 0, msg: "Zero code" });
 
     const error = await failure(new Client(USERNAME, PASSWORD).getMessagesCount());
 
+    expect(error).toBeInstanceOf(AuthenticationError);
     expect(error.message).toBe("Zero code");
-    expect(error.code).toBe(400);
+    expect(error.code).toBe(0);
+    expect(error.status).toBe(400);
+  });
+
+  it("falls back to the HTTP status when the body code is null", async () => {
+    mockTokenReply(403, { code: null, msg: "Null code" });
+
+    const error = await failure(new Client(USERNAME, PASSWORD).getMessagesCount());
+
+    expect(error.message).toBe("Null code");
+    expect(error.code).toBe(403);
+    expect(error.status).toBe(403);
   });
 
   it("handles a non-JSON error body", async () => {
@@ -663,6 +906,7 @@ describe("token endpoint HTTP errors", () => {
     expect(error).toBeInstanceOf(AuthenticationError);
     expect(error.message).toBe("Request failed with status code 502");
     expect(error.code).toBe(502);
+    expect(error.status).toBe(502);
   });
 
   it("does not retry the token call after a 401", async () => {
@@ -680,6 +924,8 @@ describe("token endpoint HTTP errors", () => {
 
     expect(error).toBeInstanceOf(AuthenticationError);
     expect(error.message).toBe("Unauthorized");
+    expect(error.code).toBe(401);
+    expect(error.status).toBe(401);
     expect(tokenCalls).toBe(1);
   });
 
@@ -728,62 +974,162 @@ describe("network-level failures", () => {
 });
 
 describe("public key fetch failures", () => {
-  // Concern: getPublicKey() runs outside the try/catch in getTokenWithCredentials,
-  // so its HTTP errors are not mapped to AuthenticationError like token errors are.
-  it("surfaces an HTTP 500 as the raw axios error and never calls the token endpoint", async () => {
+  function mockKeyReply(status: number, body?: nock.Body) {
+    const counts = { publicKey: 0 };
     nock(BASE)
       .get("/anonymous/publicKey")
       .query(true)
-      .reply(500, { code: 500, msg: "Key service down" });
+      .times(5)
+      .reply(status, () => {
+        counts.publicKey++;
+        return body;
+      });
     const token = nock(BASE).post("/oauth/token/new").reply(200, tokenResponse());
+    const api = mockApi();
+    return { counts, token, api };
+  }
+
+  it.each([400, 403, 404, 500, 503])(
+    "maps HTTP %i with msg and code in the body to AuthenticationError and never calls the token endpoint",
+    async (status) => {
+      const { counts, token, api } = mockKeyReply(status, { code: 4242, msg: "Key service down" });
+      const { provider, calls } = recordingProvider();
+      const client = new Client(USERNAME, PASSWORD, provider);
+
+      const error = await failure(client.getMessagesCount());
+
+      expect(error).toBeInstanceOf(AuthenticationError);
+      expect(error.name).toBe("AuthenticationError");
+      expect(error.message).toBe("Key service down");
+      expect(error.code).toBe(4242);
+      expect(error.status).toBe(status);
+      expect(counts.publicKey).toBe(1);
+      expect(token.isDone()).toBe(false);
+      expect(api.isDone()).toBe(false);
+      expect((client as any)._accessToken).toBeUndefined();
+      expect(calls).toEqual([]);
+    }
+  );
+
+  it.each([400, 500])("falls back to the axios message and HTTP status for %i with no body", async (status) => {
+    const { counts, token } = mockKeyReply(status);
 
     const error = await failure(new Client(USERNAME, PASSWORD).getMessagesCount());
 
-    expect(error).not.toBeInstanceOf(AuthenticationError);
-    expect(error.isAxiosError).toBe(true);
-    expect(error.response.status).toBe(500);
-    expect(error.message).toBe("Request failed with status code 500");
+    expect(error).toBeInstanceOf(AuthenticationError);
+    expect(error.message).toBe(`Request failed with status code ${status}`);
+    expect(error.code).toBe(status);
+    expect(error.status).toBe(status);
+    expect(counts.publicKey).toBe(1);
     expect(token.isDone()).toBe(false);
   });
 
-  // Concern: the response is not validated, so a missing key becomes the PEM
-  // body "undefined" and fails inside OpenSSL with an unrelated-looking error.
-  it("throws a non-AuthenticationError when the response carries no key", async () => {
-    nock(BASE)
-      .get("/anonymous/publicKey")
-      .query(true)
-      .reply(200, { code: 1, msg: "Invalid sign", success: false });
-    const token = nock(BASE).post("/oauth/token/new").reply(200, tokenResponse());
+  it("handles a non-JSON error body", async () => {
+    const { token } = mockKeyReply(502, "<html>Bad Gateway</html>");
 
     const error = await failure(new Client(USERNAME, PASSWORD).getMessagesCount());
 
-    expect(error).toBeInstanceOf(Error);
-    expect(error).not.toBeInstanceOf(AuthenticationError);
+    expect(error).toBeInstanceOf(AuthenticationError);
+    expect(error.message).toBe("Request failed with status code 502");
+    expect(error.code).toBe(502);
+    expect(error.status).toBe(502);
     expect(token.isDone()).toBe(false);
   });
 
-  it("throws a non-AuthenticationError when the key is not valid key material", async () => {
-    nock(BASE).get("/anonymous/publicKey").query(true).reply(200, ok("not-a-real-key"));
-    const token = nock(BASE).post("/oauth/token/new").reply(200, tokenResponse());
+  it("preserves a body code of 0 on an HTTP error", async () => {
+    mockKeyReply(400, { code: 0, msg: "Zero code" });
 
     const error = await failure(new Client(USERNAME, PASSWORD).getMessagesCount());
 
-    expect(error).toBeInstanceOf(Error);
-    expect(error).not.toBeInstanceOf(AuthenticationError);
+    expect(error).toBeInstanceOf(AuthenticationError);
+    expect(error.message).toBe("Zero code");
+    expect(error.code).toBe(0);
+    expect(error.status).toBe(400);
+  });
+
+  it("throws AuthenticationError with the body's msg and code when a 200 has success false", async () => {
+    const { counts, token } = mockKeyReply(200, { code: 1, msg: "Invalid sign", success: false });
+
+    const error = await failure(new Client(USERNAME, PASSWORD).getMessagesCount());
+
+    expect(error).toBeInstanceOf(AuthenticationError);
+    expect(error.message).toBe("Invalid sign");
+    expect(error.code).toBe(1);
+    expect(error.status).toBeUndefined();
+    expect(counts.publicKey).toBe(1);
     expect(token.isDone()).toBe(false);
   });
 
-  // Concern: a 401 from the public key fetch reaches the client's response
-  // interceptor, which re-authenticates and then replays error.config. That
-  // config belongs to the public key request, not the API call, so the caller
-  // receives the public key as if it were the API result.
-  it("returns the public key as the API result after a 401 on the first key fetch", async () => {
-    let keyCalls = 0;
+  it("keeps the body's code but uses the default message when success is false with an empty msg", async () => {
+    mockKeyReply(200, { code: 0, msg: "", data: null, success: false });
+
+    const error = await failure(new Client(USERNAME, PASSWORD).getMessagesCount());
+
+    expect(error).toBeInstanceOf(AuthenticationError);
+    expect(error.message).toBe("Public key missing from response");
+    expect(error.code).toBe(0);
+    expect(error.status).toBeUndefined();
+  });
+
+  it.each<[string, nock.Body]>([
+    ["has no data", { code: 0, msg: "Success", success: true }],
+    ["has null data", ok(null)],
+    ["has an empty key", ok("")],
+    ["has a non-string key", ok(12345)],
+    ["has an object for a key", ok({ key: PUBLIC_KEY })],
+    ["is an empty object", {}],
+    ["is not JSON", "<html>hello</html>"],
+    ["is empty", ""],
+  ])("throws AuthenticationError('Public key missing from response') when a 200 body %s", async (_label, body) => {
+    const { counts, token, api } = mockKeyReply(200, body);
+
+    const error = await failure(new Client(USERNAME, PASSWORD).getMessagesCount());
+
+    expect(error).toBeInstanceOf(AuthenticationError);
+    expect(error.name).toBe("AuthenticationError");
+    expect(error.message).toBe("Public key missing from response");
+    expect(error.code).toBeUndefined();
+    expect(error.status).toBeUndefined();
+    expect(counts.publicKey).toBe(1);
+    expect(token.isDone()).toBe(false);
+    expect(api.isDone()).toBe(false);
+  });
+
+  it("throws AuthenticationError('Unable to encrypt password: ...') when the key is not valid key material", async () => {
+    const { counts, token, api } = mockKeyReply(200, ok("not-a-real-key"));
+
+    const error = await failure(new Client(USERNAME, PASSWORD).getMessagesCount());
+
+    expect(error).toBeInstanceOf(AuthenticationError);
+    expect(error.message).toMatch(/^Unable to encrypt password: ./);
+    expect(error.code).toBeUndefined();
+    expect(error.status).toBeUndefined();
+    expect(counts.publicKey).toBe(1);
+    expect(token.isDone()).toBe(false);
+    expect(api.isDone()).toBe(false);
+  });
+
+  it("rejects a 401 with AuthenticationError without retrying the key fetch or replaying anything", async () => {
+    const { counts, token, api } = mockKeyReply(401, { code: 401, msg: "Unauthorized" });
+
+    const error = await failure(new Client(USERNAME, PASSWORD).getMessagesCount());
+
+    expect(error).toBeInstanceOf(AuthenticationError);
+    expect(error.message).toBe("Unauthorized");
+    expect(error.code).toBe(401);
+    expect(error.status).toBe(401);
+    expect(counts.publicKey).toBe(1);
+    expect(token.isDone()).toBe(false);
+    expect(api.isDone()).toBe(false);
+  });
+
+  it("never returns the public key as the API result after a 401 on the first key fetch", async () => {
+    const counts = { publicKey: 0 };
     nock(BASE)
       .get("/anonymous/publicKey")
       .query(true)
       .reply(401, () => {
-        keyCalls++;
+        counts.publicKey++;
         return { code: 401, msg: "Unauthorized" };
       });
     nock(BASE)
@@ -791,35 +1137,26 @@ describe("public key fetch failures", () => {
       .query(true)
       .times(2)
       .reply(200, () => {
-        keyCalls++;
+        counts.publicKey++;
         return ok(PUBLIC_KEY);
       });
     const token = nock(BASE).post("/oauth/token/new").reply(200, tokenResponse());
     const api = mockApi();
+    const client = new Client(USERNAME, PASSWORD);
 
-    const result = await new Client(USERNAME, PASSWORD).getMessagesCount();
+    const error = await failure(client.getMessagesCount());
 
-    expect(result).toBe(PUBLIC_KEY);
-    expect(keyCalls).toBe(3);
-    expect(token.isDone()).toBe(true);
+    expect(error).toBeInstanceOf(AuthenticationError);
+    expect(error.message).toBe("Unauthorized");
+    expect(error.status).toBe(401);
+    expect(counts.publicKey).toBe(1);
+    expect(token.isDone()).toBe(false);
     expect(api.isDone()).toBe(false);
-  });
 
-  it("rejects with the second failure when the key fetch returns 401 twice", async () => {
-    let keyCalls = 0;
-    nock(BASE)
-      .get("/anonymous/publicKey")
-      .query(true)
-      .times(5)
-      .reply(401, () => {
-        keyCalls++;
-        return { code: 401, msg: "Unauthorized" };
-      });
-
-    const error = await failure(new Client(USERNAME, PASSWORD).getMessagesCount());
-
-    expect(error).not.toBeInstanceOf(AuthenticationError);
-    expect(error.response.status).toBe(401);
-    expect(keyCalls).toBe(2);
+    // The next call authenticates normally and gets the real API result.
+    expect(await client.getMessagesCount()).toBe(3);
+    expect(counts.publicKey).toBe(2);
+    expect(token.isDone()).toBe(true);
+    expect(api.isDone()).toBe(true);
   });
 });
