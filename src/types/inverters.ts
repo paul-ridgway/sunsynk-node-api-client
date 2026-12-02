@@ -19,7 +19,7 @@ export interface InverterInfo {
   pac:                number;
   etoday:             number;
   etotal:             number;
-  updateAt:           Date;
+  updateAt:           string;
   opened:             number;
   plant:              Plant;
   gatewayVO:          GatewayVO;

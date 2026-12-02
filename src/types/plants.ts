@@ -10,7 +10,7 @@ export interface PlantInfo {
   etoday: number;
   etotal: number;
   updateAt: string;
-  createAt: Date;
+  createAt: string;
   type: number;
   masterId: number;
   share: boolean;
@@ -52,7 +52,7 @@ export interface Charge {
   price: number;
   type: number;
   stationId: number;
-  createAt: Date;
+  createAt: string;
 }
 
 export interface Master {
@@ -78,7 +78,7 @@ export interface PlantPayload {
   name: string;
   totalPower: number;
   thumbUrl: string;
-  joinDate: Date;
+  joinDate: string;
   type: number;
   status: number;
   charges: Charge[];
@@ -90,7 +90,7 @@ export interface PlantPayload {
   currency: Currency;
   timezone: Timezone;
   realtime: RealtimeDataPayload;
-  createAt: Date;
+  createAt: string;
   phone: string;
   email: string;
   installer: string;

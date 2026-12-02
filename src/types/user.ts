@@ -5,7 +5,7 @@
       avatar: string;
       gender: number;
       mobile?: any;
-      createAt: Date;
+      createAt: string;
       type?: any;
       tempUnit: string;
       company?: any;
